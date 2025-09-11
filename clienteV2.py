@@ -15,8 +15,6 @@ import base64
 import time
 import random
 
-# Importamos las mismas funciones que en server (para que el cliente haga la misma generación/transformaciones).
-# Para simplicidad en este demo se copy-pastean versiones locales (idénticas).
 KEY_TABLE_SIZE = 5
 KEY_BITS = 64
 
@@ -83,8 +81,16 @@ def f_sub(data, key_bytes):
     return out
 
 def f_swap_halves(data, _):
-    L = len(data)//2
-    return data[L:] + data[:L]
+    n = len(data)
+    L = n // 2
+    if n % 2 == 0:
+        # n par: swap simple
+        return data[L:] + data[:L]
+    else:
+        # n impar: dejar el byte central en su sitio
+        # [0..L-1] [L] [L+1..n-1]  ->  [L+1..n-1] [L] [0..L-1]
+        return data[L+1:] + data[L:L+1] + data[:L]
+
 
 REVERSIBLE_FUNCS = [
     ("xor", f_xor, f_xor),
@@ -126,8 +132,6 @@ def decrypt_payload(payload_bytes, key, psn):
         data = inv(data, key_b)
     return bytes(data)
 
-import socket
-
 def send_json(sock, obj):
     s = json.dumps(obj).encode('utf-8')
     sock.sendall(struct.pack("!I", len(s)))
@@ -165,21 +169,19 @@ def client_main(host, port, node_id="cliente1"):
     s.connect((host, port))
     print(f"[+] Conectado a {host}:{port}")
 
-    # Generamos P,Q,S 
+    # -------- FCM --------
     P = random.randint(1000, 1000000)
     Q = random.randint(1000, 1000000)
     S = random.randint(0, (1<<KEY_BITS)-1)
 
-    # Enviamos FCM con P,Q,S
     payload = json.dumps({"P": str(P), "Q": str(Q), "S": str(S)}).encode('utf-8')
     send_json(s, make_message_dict(node_id, "FCM", 0, payload))
     print("[FCM] enviado P,Q,S al server.")
 
-    # Esperar respuesta (ACK)
-    resp = recv_json(s)
+    resp = recv_json(s)            # FCM_ACK (texto en claro encapsulado en JSON)
     print("Resp:", resp)
 
-    # Generar nuestra tabla de claves local (ambos deben generar idéntica por diseñol)
+    # NOTE: Tras FCM, generar tabla y reiniciar índice (no consumir llaves)
     keys = generate_key_table(P, Q, S, n=KEY_TABLE_SIZE)
     print("Tabla de llaves:")
     print("**********************************")
@@ -188,49 +190,62 @@ def client_main(host, port, node_id="cliente1"):
     print("**********************************")
     key_idx = 0
 
-    # Enviar algunos mensajes RM cifrados
-    mensajes = ["Hola server", "mensaje1", "mensaje2", "mensaje final"]
-    for i, text in enumerate(mensajes):
-        if text=="mensaje2":
-            # Generamos P,Q,S (en el paper estos pueden venir de TRNG/param físicos; aquí pseudoaleatorios)
-            P = random.randint(1000, 1000000)
-            Q = random.randint(1000, 1000000)
-            S = random.randint(0, (1<<KEY_BITS)-1)
+    # -------- Bucle de RMs --------
+    mensajes = ["Hola", "mensaje1", "mensaje2", "mensaje final"]
+    for text in mensajes:
+        # (Opcional) Forzar KUM justo antes de "mensaje2"
+        if text == "mensaje2":
+            newP = random.randint(1000, 1000000)
+            newQ = random.randint(1000, 1000000)
+            newS = random.randint(0, (1<<KEY_BITS)-1)
 
-            # Enviamos FCM con P,Q,S
-            payload = json.dumps({"P": str(P), "Q": str(Q), "S": str(S)}).encode('utf-8')
-            send_json(s, make_message_dict(node_id, "KUM", 0, payload))
+            kum_payload = json.dumps({"P": str(newP), "Q": str(newQ), "S": str(newS)}).encode('utf-8')
+            send_json(s, make_message_dict(node_id, "KUM", 0, kum_payload))
             print("[KUM] enviado nuevos P,Q,S al server.")
 
-            # Esperar respuesta (ACK)
-            resp = recv_json(s)
-            print("Resp:", resp)
+            kum_resp = recv_json(s)   # KUM_ACK (texto en claro encapsulado en JSON)
+            print("Resp:", kum_resp)
 
-            # Generar nuestra tabla de claves local (ambos deben generar idéntica por diseñol)
-            keys = generate_key_table(P, Q, S, n=KEY_TABLE_SIZE)
+            # NOTE: Tras KUM, regenerar tabla y reiniciar índice (no consumir llaves)
+            keys = generate_key_table(newP, newQ, newS, n=KEY_TABLE_SIZE)
             print("nueva tabla de llaves:")
             print("**********************************")
             for k in keys:
-              print(k)
+                print(k)
             print("**********************************")
             key_idx = 0
-        psn = (random.randint(0, 15)) & 0xF
-        key = keys[key_idx % len(keys)]; key_idx += 1
-        enc = encrypt_payload(text.encode('utf-8'), key, psn)
+
+        # Enviar RM con PSN aleatorio (0..15)
+        psn = random.randint(0, 15) & 0xF
+
+        # Consumir llave para ENVIAR
+        key_out = keys[key_idx % len(keys)]
+        # DEBUG: print(f"[DEBUG] ENVIAR: key_idx_out={key_idx%len(keys)}, psn={psn}")
+        key_idx += 1
+
+        enc = encrypt_payload(text.encode('utf-8'), key_out, psn)
         send_json(s, make_message_dict(node_id, "RM", psn, enc))
         print(f"[RM] enviado: '{text}' (psn={psn})")
-        # recibir ACK
-        ack = recv_json(s)
-        if ack:
-            ack_psn = int(ack.get("psn",0)) & 0xF
-            ack_payload = base64.b64decode(ack.get("payload",""))
-            # usar siguiente key para descifrar ACK
-            ack_key = keys[key_idx % len(keys)]; key_idx += 1
-            dec = decrypt_payload(ack_payload, ack_key, ack_psn)
-            print("[ACK descifrado]:", dec.decode('utf-8', errors='replace'))
-        time.sleep(0.5)
 
-    # enviar LCM (cierre)
+        # Recibir ACK
+        ack = recv_json(s)
+        if ack and ack.get("type") == "RM_ACK":
+            ack_psn = int(ack.get("psn", 0)) & 0xF
+            ack_payload = base64.b64decode(ack.get("payload", ""))
+
+            # Consumir SIGUIENTE llave para RECIBIR
+            key_in = keys[key_idx % len(keys)]
+            # DEBUG: print(f"[DEBUG] RECIBIR: key_idx_in={key_idx%len(keys)}, ack_psn={ack_psn}")
+            key_idx += 1
+
+            dec = decrypt_payload(ack_payload, key_in, ack_psn)
+            print("[ACK descifrado]:", dec.decode('utf-8', errors='replace'))
+        else:
+            print("[!] Respuesta inesperada o vacía:", ack)
+
+        time.sleep(0.3)
+
+    # -------- Cerrar --------
     send_json(s, make_message_dict(node_id, "LCM", 0, b""))
     s.close()
     print("Conexion cerrada.")

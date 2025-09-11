@@ -86,8 +86,16 @@ def f_sub(data, key_bytes):
     return out
 
 def f_swap_halves(data, _):
-    L = len(data)//2
-    return data[L:] + data[:L]
+    n = len(data)
+    L = n // 2
+    if n % 2 == 0:
+        # n par: swap simple
+        return data[L:] + data[:L]
+    else:
+        # n impar: dejar el byte central en su sitio
+        # [0..L-1] [L] [L+1..n-1]  ->  [L+1..n-1] [L] [0..L-1]
+        return data[L+1:] + data[L:L+1] + data[:L]
+
 
 # Map de funciones y sus inversas (para de/encrypt)
 REVERSIBLE_FUNCS = [
